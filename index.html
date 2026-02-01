@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SITE_URL="https://inflaraterussia.preview.emergentagent.com/"
+OUT_DIR="inflarate-site"
+CLEANED_ZIP="cleaned-inflarate-site.zip"
+
+echo "1) Зеркалирование сайта..."
+wget -m -p -k -E -np "$SITE_URL" -P "$OUT_DIR"
+
+cd "$OUT_DIR" || { echo "Папка $OUT_DIR не найдена"; exit 1; }
+
+echo "2) Поиск файлов с вхождением 'emergent'..."
+# Список всех файлов (текстовых и бинарных), где встречается слово
+grep -RIl --binary-files=without-match -i "emergent" . > ../files_with_emergent.txt || true
+
+echo "3) Создаю резервные копии и удаляю вхождения в текстовых файлах..."
+# Обрабатываем файлы по списку
+while IFS= read -r f; do
+  # игнорируем пустые строки
+  [[ -z "$f" ]] && continue
+  # абсолютный путь
+  fp="$f"
+  cp -- "$fp" "${fp}.bak"
+  # Определим mime-тип; если file отсутствует, попробуем заменить в любом текстовом файле
+  mime=$(file -b --mime-type "$fp" 2>/dev/null || echo "application/octet-stream")
+  if [[ "$mime" == text/* ]] || [[ "$mime" == application/json ]] || [[ "$mime" == application/xml ]] || [[ "$mime" == image/svg+xml ]]; then
+    # удаляем фразу и отдельные вхождения, регистронезависимо
+    perl -0777 -pe 's/\bmade with emergent\b//ig; s/\bemergent\b//ig' -i "$fp"
+    echo "Edited text file: $fp"
+  else
+    # бинарный файл оставляем нетронутым (мы только сохраняем список)
+    echo "Binary (left as-is): $fp" >> ../binary_files_with_emergent.txt
+  fi
+done < ../files_with_emergent.txt || true
+
+echo "4) Переименование файлов/путей, содержащих 'emergent' в имени (и исправление ссылок на них)..."
+# Находим файлы/папки с 'emergent' в имени, обрабатываем глубже (depth) чтобы переименования прошли корректно
+find . -depth -iname '*emergent*' -print0 | while IFS= read -r -d '' old; do
+  new=$(echo "$old" | sed -E 's/[eE]mergent//g')
+  # если совпадают — пропускаем
+  if [[ "$old" == "$new" ]]; then
+    continue
+  fi
+  # заменяем вхождение имени файла во всех текстовых файлах (чтобы ссылки не сломались)
+  old_base=$(basename "$old")
+  new_base=$(basename "$new")
+  # экранируем для sed
+  esc_old=$(printf '%s\n' "$old_base" | sed -e 's/[\/&]/\\&/g')
+  esc_new=$(printf '%s\n' "$new_base" | sed -e 's/[\/&]/\\&/g')
+  # безопасно заменить в файлах
+  find . -type f -exec sed -i "s/${esc_old}/${esc_new}/g" {} \; 2>/dev/null || true
+  # затем переименовать файл/папку
+  mv -v -- "$old" "$new"
+  echo "Renamed: $old -> $new"
+done
+
+echo "5) Поиск растровых изображений, содержащих 'emergent' в бинарном содержимом (проверка 'strings')..."
+# Это поможет найти изображения, где emergent может быть в metadata или встроено текстом в виде текста (но не гарантирует визуальную проверку)
+find . -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \) -print0 \
+  | xargs -0 -I{} sh -c "grep -a -I -i 'emergent' '{}' && echo '{}' >> ../raster_images_with_emergent.txt" 2>/dev/null || true
+
+echo "6) Файлы, в которых слово было в бинарном контенте (не отредактировано автоматически):"
+[[ -f ../binary_files_with_emergent.txt ]] && sed -n '1,200p' ../binary_files_with_emergent.txt || true
+[[ -f ../raster_images_with_emergent.txt ]] && sed -n '1,200p' ../raster_images_with_emergent.txt || true
+
+cd ..
+
+echo "7) Создаю ZIP с очищенной копией..."
+zip -r "$CLEANED_ZIP" "$OUT_DIR" > /dev/null
+
+echo "Готово.
+- Архив: $CLEANED_ZIP
+- Список всех исходных файлов с вхождением 'emergent': files_with_emergent.txt
+- Бинарные файлы, оставшиеся без автоматической правки: binary_files_with_emergent.txt
+- Растровые изображения, где встречалось 'emergent': raster_images_with_emergent.txt
+- В резервных копиях изменённых файлов сохранены файлы с расширением .bak рядом с оригиналами.
+
+Загрузите $CLEANED_ZIP сюда в чат, и я проверю результат/сделаю дополнительные правки при необходимости."
